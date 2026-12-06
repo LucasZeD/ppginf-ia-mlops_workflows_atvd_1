@@ -1,0 +1,155 @@
+\documentclass[portuguese]{sbc2025}
+
+\usepackage{fancyvrb}
+\DefineVerbatimEnvironment{comandos}{Verbatim}{fontsize=\small,frame=single}
+\graphicspath{{../docs/prints/}}
+\hypersetup{pdftitle={ShopBrasil — Orquestração de workflows com Apache Airflow},
+            pdfauthor={Lucas Zegrine Duarte}}
+\fancyfoot[C]{\thepage}
+\fancypagestyle{plain}{%
+  \fancyhf{}
+  \fancyhead[L]{\footnotesize\itshape PUC Minas • Pós-graduação em Engenharia de Inteligência Artificial e MLOps}
+  \fancyfoot[C]{\thepage}
+}
+\captionsetup{hypcap=false}
+
+\category{Orquestração de Workflows — Atividade 1}
+\title[ShopBrasil — Atividade 1]{ShopBrasil — Orquestração de preços por categoria com Apache Airflow}
+\engtitle{ShopBrasil — Orchestrating product price metrics with Apache Airflow}
+\author[Lucas Zegrine Duarte]{%
+  \affil{\textbf{Lucas Zegrine Duarte} • PUC Minas •
+  \href{mailto:lucas.zegrine@gmail.com}{lucas.zegrine@gmail.com}}}
+
+\newcommand{\captura}[3]{%
+  \par\medskip\noindent
+  \begin{minipage}{\linewidth}
+    \centering
+    \includegraphics[width=\linewidth,height=.32\textheight,keepaspectratio]{#1}
+    \captionof{figure}{#3}\label{fig:#2}
+  \end{minipage}\par\smallskip
+}
+
+\begin{document}
+% Exibir as capturas em coluna única para preservar a legibilidade.
+\onecolumn
+\begingroup
+\setlength{\parindent}{0pt}
+\maketitle
+\endgroup
+\begin{abstract-pt}
+Este tutorial acompanha a migração de um script agendado via cron para uma DAG do Apache Airflow. O fluxo coleta produtos, calcula métricas por categoria e grava os resultados no PostgreSQL. As capturas mostram como verificar a execução da interface até o banco de dados.
+\end{abstract-pt}
+\begin{abstract-en}
+This tutorial follows the migration of a cron job to Apache Airflow, covering product ingestion, mapped price calculations, and PostgreSQL persistence.
+\end{abstract-en}
+
+\section{Preparar e iniciar o ambiente}
+
+A aplicação usa Docker Compose. O PostgreSQL de metadados guarda estados e XComs do Airflow. O segundo PostgreSQL, \texttt{postgres-dw}, recebe as métricas que alimentam o painel. O scheduler agenda e executa as tasks com o \texttt{LocalExecutor}, e o webserver oferece a interface de acompanhamento.
+
+Abra o terminal PowerShell na raiz da atividade e execute os comandos abaixo. A cópia condicional preserva um possível \texttt{.env} já configurado.
+
+\begin{comandos}
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+New-Item -ItemType Directory -Force logs | Out-Null
+docker compose up -d
+docker compose ps -a
+\end{comandos}
+
+O serviço \texttt{airflow-init} migra o banco interno, cria o usuário local e registra o pool \texttt{ecommerce\_pool} com dois slots. Aguarde a conclusão desse serviço e o estado \texttt{healthy} do webserver. Com Docker e Compose disponíveis, o ambiente também precisa de acesso à FakeStore API durante a coleta.
+
+\captura{00_dag_docs.png}{docs}{Documentação da DAG no Airflow. O campo \texttt{doc\_md} apresenta finalidade, periodicidade e topologia.}
+
+\clearpage
+\section{Disparar e acompanhar a DAG}
+
+Acesse \url{http://localhost:8080} e entre com as credenciais locais \texttt{airflow} / \texttt{airflow}. Na lista de DAGs, localize \texttt{shopbrasil\_precos\_por\_categoria}, ative o controle à esquerda e acione \textbf{Trigger DAG}. O disparo manual permite conferir o fluxo imediatamente. O agendamento regular é \texttt{0 6 * * *}, diariamente às 06h no fuso \texttt{America/Sao\_Paulo}. A configuração \texttt{catchup=False} limita a criação automática às execuções mais recentes, e \texttt{max\_active\_runs=1} limita a concorrência entre execuções da DAG.
+
+\captura{01_lista_dags.png}{lista}{Lista de DAGs. Confira o controle de ativação, a expressão de agendamento e os estados das execuções.}
+
+Abra a aba \textbf{Grid}, selecione a execução e expanda os grupos de tasks. A execução documentada no repositório tem ID \nolinkurl{manual__2026-11-26T03:08:56+00:00}, terminou com estado \texttt{success} em 8 segundos e consolidou 20 produtos em quatro categorias.
+
+\captura{02_grid_execucao.png}{grid}{Grid da execução registrada. As células verdes indicam sucesso na execução selecionada.}
+
+\clearpage
+\section{Ler o grafo e seguir a ingestão}
+
+A aba \textbf{Graph} mostra as dependências entre as tasks. Os três \texttt{TaskGroups} organizam a visualização. A TaskFlow API usa \texttt{@dag} e \texttt{@task} para declarar o fluxo. Quando uma task recebe a saída de outra, o Airflow reconhece a dependência e resolve o valor pelo XCom em tempo de execução. As dependências de preparação das tabelas são declaradas com \texttt{>>}.
+
+\captura{03_graph_taskgroups.png}{graph}{Grafo com ingestão linear, análise com abertura e reunião de ramos, e duas saídas de persistência.}
+
+\begin{enumerate}
+\item \texttt{buscar\_produtos} consulta \texttt{/products} da FakeStore API com timeout. A saída mantém apenas ID, título, preço e categoria para limitar o volume no XCom. Respostas HTTP com erro, JSON inválido ou listas vazias geram erro de coleta.
+\item \texttt{validar\_produtos} executa o operador \texttt{ValidarProdutosOperator}. Ele registra e descarta produtos com campos obrigatórios ausentes, tipos incorretos, preço negativo ou categoria vazia. Se nenhum registro for válido, a etapa falha.
+\item \texttt{agrupar\_por\_categoria} transforma a lista validada em grupos de preços, ordenados pelo nome da categoria. Cada grupo passa a ser a entrada de uma instância da etapa seguinte.
+\end{enumerate}
+
+Para inspecionar a ingestão, selecione cada task no \textbf{Grid} e abra \textbf{Logs}. Compare o total recebido na coleta com os totais de válidos e descartados no operador. O log do agrupamento indica os nomes e a quantidade de categorias que alimentam o mapeamento.
+
+\clearpage
+\section{Entender o mapeamento e o pool}
+
+A chamada \texttt{calcular\_metricas.expand(grupo=grupos)} cria uma instância por grupo. Esse \emph{fan-out} é decidido em tempo de execução a partir do catálogo. Cada instância conta os produtos e calcula a média aritmética, o mínimo e o máximo dos preços da categoria. Os preços são arredondados a duas casas.
+
+\captura{04_tasks_mapeadas.png}{mapping}{Instâncias mapeadas de \texttt{calcular\_metricas}. Os quatro índices representam os quatro grupos recebidos.}
+
+Cada instância usa um slot de \texttt{ecommerce\_pool}. Os dois slots limitam a duas as instâncias simultâneas nesse pool, ainda que o catálogo tenha mais categorias. Para conferir essa configuração, abra \textbf{Admin → Pools} no Airflow.
+
+\captura{07_pool_ecommerce.png}{pool}{Configuração de \texttt{ecommerce\_pool} com dois slots no Airflow.}
+
+\clearpage
+\section{Consolidar as métricas e preparar a gravação}
+
+\texttt{consolidar\_metricas} reúne os resultados das instâncias mapeadas em uma lista ordenada por categoria. Esse \emph{fan-in} entrega o conjunto completo à persistência. Para conferi-lo, abra a task no \textbf{Grid} e consulte \textbf{Logs}. Na execução registrada, \texttt{electronics} tinha seis produtos, com média 332,50, mínimo 64,00 e máximo 999,99.
+
+\captura{05_log_consolidar_metricas.png}{consolidacao}{Log de \texttt{consolidar\_metricas} com quantidade e preços por categoria.}
+
+\texttt{criar\_tabelas} garante a existência das tabelas de destino. Depois, \texttt{salvar\_snapshot} e \texttt{salvar\_historico} podem executar em paralelo, consumindo a mesma lista consolidada. A conexão lógica \texttt{postgres\_dw}, configurada no Compose, é resolvida por \texttt{PostgresHook}.
+
+\captura{06_log_salvar_snapshot.png}{gravacao}{Log de \texttt{salvar\_snapshot} com a data de referência e as quatro categorias gravadas ou atualizadas.}
+
+\clearpage
+\section{Consultar o banco e testar a reexecução}
+
+Abra o cliente \texttt{psql} com \verb|docker compose exec postgres-dw psql -U dw_user -d shopbrasil_dw|. Consulte as duas tabelas. A data do exemplo vem do fim do intervalo de dados da execução convertido para o fuso de São Paulo. Em uma nova execução, ajuste a data conforme o log de gravação.
+
+\begin{comandos}
+SELECT categoria, qtd_produtos, preco_medio, preco_min, preco_max
+FROM metricas_categoria_snapshot
+WHERE data_referencia = DATE '2026-11-25' ORDER BY categoria;
+
+SELECT data_referencia, run_id, categoria, preco_medio, coletado_em
+FROM metricas_categoria_historico
+ORDER BY coletado_em DESC, categoria;
+\end{comandos}
+
+A chave primária do snapshot combina data e categoria. Em uma transação, o \emph{upsert} insere ou atualiza essas chaves e remove categorias ausentes no resultado atual para a mesma data. Para verificar, execute a primeira consulta, abra a mesma run no Airflow e use \textbf{Clear} somente em \texttt{persistencia.salvar\_snapshot}. Aguarde o estado \texttt{success} e repita a consulta. Com a mesma entrada, as categorias e métricas permanecem iguais, sem duplicação de chaves.
+
+\captura{08_tabela_snapshot.png}{snapshot}{Saída do PostgreSQL para o snapshot de 25/11/2026, com uma linha por categoria.}
+
+O histórico insere linhas em modo \emph{append}, com ID da execução e horário de coleta. Reexecutar a task de histórico adiciona registros. O reprocessamento isolado do snapshot mantém o histórico intacto.
+
+\captura{09_tabela_historico.png}{historico}{Saída da consulta ao histórico, com registros da execução analisada e de execuções anteriores.}
+
+\clearpage
+\section{Interpretar os alertas e encerrar}
+
+A coleta é a etapa mais exposta a falhas externas. Ela registra a exceção e a relança para o Airflow aplicar até cinco novas tentativas. O atraso-base é de 30 segundos, com \emph{backoff} exponencial e limite de dez minutos entre tentativas. Os callbacks registram sucesso, nova tentativa e falha definitiva no log e em \texttt{logs/alertas.log}. Há também um SLA de 30 minutos configurado na coleta para monitorar atrasos no fluxo agendado.
+
+\begin{comandos}
+Get-Content logs/alertas.log
+\end{comandos}
+
+\captura{10_alertas_log.png}{alertas}{Saída do arquivo de alertas simulados. A execução analisada contém um evento de sucesso da coleta.}
+
+Em um teste opcional de resiliência, use um ambiente local de teste, ajuste temporariamente \texttt{API\_BASE\_URL} em \path{dags/common/config.py} para um caminho inexistente e dispare uma nova execução. Acompanhe o estado \texttt{up\_for\_retry} no \textbf{Grid} e a mensagem de nova tentativa no arquivo de alertas. Quando as tentativas se esgotarem, a coleta entra em \texttt{failed} e o callback registra a falha definitiva. Restaure a URL original após o teste. As capturas deste relatório registram o cenário de sucesso.
+
+Ao terminar, use \verb|docker compose down| para parar o ambiente e preservar os volumes nomeados.
+
+\section{Resultado observado}
+
+A execução registrada mostra a sequência completa entre coleta, processamento e gravação. O \textbf{Grid} confirma o sucesso das tasks, o \textbf{Graph} mostra as dependências, os logs expõem os valores consolidados e as consultas conferem as linhas persistidas para as quatro categorias. As figuras foram reutilizadas do diretório \path{docs/prints/}. As telas do Airflow são capturas da interface e as figuras de consultas e alertas reproduzem saídas registradas de terminal. O registro detalhado da execução está em \path{RESULTADOS.md}.
+
+Em 06/12/2026, a validação local \nolinkurl{validacao_relatorio_c4b383e9} concluiu as 11 instâncias de tasks com estado \texttt{success}, incluindo as quatro instâncias mapeadas. A consulta ao PostgreSQL confirmou 20 produtos somados no histórico dessa execução e quatro categorias com métricas correspondentes no snapshot de 06/12/2026.
+
+\end{document}
